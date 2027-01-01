@@ -44,8 +44,11 @@ from agno.run.agent import (
     ToolCallCompletedEvent,
     ToolCallErrorEvent,
     ToolCallStartedEvent,
+    ToolCallUpdatedEvent,
 )
 from agno.run.requirement import RunRequirement
+from agno.run.team import CompactionCompletedEvent as TeamCompactionCompletedEvent
+from agno.run.team import CompactionStartedEvent as TeamCompactionStartedEvent
 from agno.run.team import CompressionCompletedEvent as TeamCompressionCompletedEvent
 from agno.run.team import CompressionStartedEvent as TeamCompressionStartedEvent
 from agno.run.team import FollowupsCompletedEvent as TeamFollowupsCompletedEvent
@@ -161,6 +164,7 @@ def create_run_completed_event(from_run_response: RunOutput) -> RunCompletedEven
         metadata=from_run_response.metadata,  # type: ignore
         metrics=from_run_response.metrics,  # type: ignore
         session_state=from_run_response.session_state,  # type: ignore
+        decisions=from_run_response.decisions,
     )
 
 
@@ -603,6 +607,16 @@ def create_team_tool_call_started_event(
     )
 
 
+def create_tool_call_updated_event(from_run_response: RunOutput, tool: ToolExecution) -> ToolCallUpdatedEvent:
+    return ToolCallUpdatedEvent(
+        session_id=from_run_response.session_id,
+        agent_id=from_run_response.agent_id,  # type: ignore
+        agent_name=from_run_response.agent_name,  # type: ignore
+        run_id=from_run_response.run_id,
+        tool=tool,
+    )
+
+
 def create_tool_call_completed_event(
     from_run_response: RunOutput, tool: ToolExecution, content: Optional[Any] = None
 ) -> ToolCallCompletedEvent:
@@ -1028,6 +1042,36 @@ def create_team_compression_completed_event(
         tool_results_compressed=tool_results_compressed,
         original_size=original_size,
         compressed_size=compressed_size,
+    )
+
+
+def create_team_compaction_started_event(
+    from_run_response: TeamRunOutput,
+) -> TeamCompactionStartedEvent:
+    return TeamCompactionStartedEvent(
+        session_id=from_run_response.session_id,
+        team_id=from_run_response.team_id,  # type: ignore
+        team_name=from_run_response.team_name,  # type: ignore
+        run_id=from_run_response.run_id,
+    )
+
+
+def create_team_compaction_completed_event(
+    from_run_response: TeamRunOutput,
+    messages_compacted: Optional[int] = None,
+    tokens_before: Optional[int] = None,
+    tokens_after: Optional[int] = None,
+    archived: Optional[bool] = None,
+) -> TeamCompactionCompletedEvent:
+    return TeamCompactionCompletedEvent(
+        session_id=from_run_response.session_id,
+        team_id=from_run_response.team_id,  # type: ignore
+        team_name=from_run_response.team_name,  # type: ignore
+        run_id=from_run_response.run_id,
+        messages_compacted=messages_compacted,
+        tokens_before=tokens_before,
+        tokens_after=tokens_after,
+        archived=archived,
     )
 
 

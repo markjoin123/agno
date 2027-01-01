@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -29,7 +30,7 @@ from agno.media import Audio
 from agno.models.base import Model
 from agno.models.fallback import acall_model_stream_with_fallback, call_model_stream_with_fallback
 from agno.models.message import Message
-from agno.models.response import ModelResponse, ModelResponseEvent
+from agno.models.response import ModelResponse, ModelResponseEvent, merge_tool_executions
 from agno.reasoning.step import NextAction, ReasoningStep, ReasoningSteps
 from agno.run import RunContext
 from agno.run.agent import RUN_OUTPUT_EVENT_TYPES, Followups, RunEvent, RunOutput, RunOutputEvent
@@ -38,6 +39,7 @@ from agno.run.requirement import RunRequirement
 from agno.run.team import TEAM_RUN_OUTPUT_EVENT_TYPES, TeamRunOutput, TeamRunOutputEvent
 from agno.session import AgentSession
 from agno.tools.function import Function
+from agno.utils.agent import tool_call_limit_left
 from agno.utils.events import (
     create_compression_completed_event,
     create_compression_started_event,
@@ -55,6 +57,7 @@ from agno.utils.events import (
     create_tool_call_completed_event,
     create_tool_call_error_event,
     create_tool_call_started_event,
+    create_tool_call_updated_event,
     handle_event,
 )
 from agno.utils.log import log_debug, log_warning
@@ -588,7 +591,7 @@ def generate_response_with_output_model(
     if agent.output_model is None:
         return
 
-    messages_for_output_model = get_messages_for_output_model(agent, run_messages.messages)
+    messages_for_output_model = get_messages_for_output_model(agent, run_messages)
     output_model_response: ModelResponse = agent.output_model.response(messages=messages_for_output_model)
 
     # Accumulate output model metrics
@@ -630,7 +633,7 @@ def generate_response_with_output_model_stream(
             store_events=agent.store_events,
         )
 
-    messages_for_output_model = get_messages_for_output_model(agent, run_messages.messages)
+    messages_for_output_model = get_messages_for_output_model(agent, run_messages)
 
     model_response = ModelResponse(content="")
 
@@ -669,7 +672,7 @@ async def agenerate_response_with_output_model(
     if agent.output_model is None:
         return
 
-    messages_for_output_model = get_messages_for_output_model(agent, run_messages.messages)
+    messages_for_output_model = get_messages_for_output_model(agent, run_messages)
     output_model_response: ModelResponse = await agent.output_model.aresponse(messages=messages_for_output_model)
 
     # Accumulate output model metrics
@@ -711,7 +714,7 @@ async def agenerate_response_with_output_model_stream(
             store_events=agent.store_events,
         )
 
-    messages_for_output_model = get_messages_for_output_model(agent, run_messages.messages)
+    messages_for_output_model = get_messages_for_output_model(agent, run_messages)
 
     model_response = ModelResponse(content="")
 
@@ -980,21 +983,9 @@ def update_run_response(
     if model_response.provider_data is not None:
         run_response.model_provider_data = model_response.provider_data
 
-    # Update the run_response tools with the model response tool_executions.
-    # Dedupe by tool_call_id: with checkpoint="tool-batch" the per-batch callback
-    # already wrote tools into run_response, so naive extend would duplicate
-    # every execution. Replace existing entries (in place, preserving order)
-    # and append only genuinely new ones.
+    # A mid-run checkpoint may already have written these executions onto the run.
     if model_response.tool_executions is not None:
-        if run_response.tools is None:
-            run_response.tools = list(model_response.tool_executions)
-        else:
-            existing_by_id = {t.tool_call_id: i for i, t in enumerate(run_response.tools) if t.tool_call_id}
-            for tool in model_response.tool_executions:
-                if tool.tool_call_id and tool.tool_call_id in existing_by_id:
-                    run_response.tools[existing_by_id[tool.tool_call_id]] = tool
-                else:
-                    run_response.tools.append(tool)
+        run_response.tools = merge_tool_executions(run_response.tools, model_response.tool_executions)
 
         # For Reasoning/Thinking/Knowledge Tools update reasoning_content in RunOutput
         for tool_call in model_response.tool_executions:
@@ -1036,10 +1027,15 @@ def handle_model_response_stream(
     stream_events: bool = False,
     session_state: Optional[Dict[str, Any]] = None,
     run_context: Optional[RunContext] = None,
+    continued: bool = False,
 ) -> Iterator[RunOutputEvent]:
     from agno.agent._messages import _recompact_after_overflow
 
     agent.model = cast(Model, agent.model)
+    # A continued run has already spent part of its limit.
+    tool_call_limit = agent.tool_call_limit
+    if continued:
+        tool_call_limit = tool_call_limit_left(tool_call_limit, run_messages.messages, run_response)
 
     reasoning_state = {
         "reasoning_started": False,
@@ -1066,7 +1062,7 @@ def handle_model_response_stream(
         response_format=response_format,
         tools=tools,
         tool_choice=agent.tool_choice,
-        tool_call_limit=agent.tool_call_limit,
+        tool_call_limit=tool_call_limit,
         stream_model_response=stream_model_response,
         run_response=run_response,
         send_media_to_model=agent.send_media_to_model,
@@ -1200,10 +1196,15 @@ async def ahandle_model_response_stream(
     stream_events: bool = False,
     session_state: Optional[Dict[str, Any]] = None,
     run_context: Optional[RunContext] = None,
+    continued: bool = False,
 ) -> AsyncIterator[RunOutputEvent]:
     from agno.agent._messages import _arecompact_after_overflow
 
     agent.model = cast(Model, agent.model)
+    # A continued run has already spent part of its limit.
+    tool_call_limit = agent.tool_call_limit
+    if continued:
+        tool_call_limit = tool_call_limit_left(tool_call_limit, run_messages.messages, run_response)
 
     reasoning_state = {
         "reasoning_started": False,
@@ -1230,7 +1231,7 @@ async def ahandle_model_response_stream(
         response_format=response_format,
         tools=tools,
         tool_choice=agent.tool_choice,
-        tool_call_limit=agent.tool_call_limit,
+        tool_call_limit=tool_call_limit,
         stream_model_response=stream_model_response,
         run_response=run_response,
         send_media_to_model=agent.send_media_to_model,
@@ -1560,11 +1561,25 @@ def handle_model_response_chunk(
             # Add tool calls to the run_response
             tool_executions_list = model_response_event.tool_executions
             if tool_executions_list is not None:
-                # Add tool calls to the agent.run_response
                 if run_response.tools is None:
-                    run_response.tools = tool_executions_list
-                else:
-                    run_response.tools.extend(tool_executions_list)
+                    run_response.tools = []
+                for paused_tool in tool_executions_list:
+                    # A tool that paused mid-call was added when it started: replace that entry
+                    started = next(
+                        (
+                            i
+                            for i, t in enumerate(run_response.tools)
+                            if t.tool_call_id == paused_tool.tool_call_id
+                            and t.tool_name == paused_tool.tool_name
+                            and t.result is None
+                            and not t.is_paused
+                        ),
+                        None,
+                    )
+                    if started is None:
+                        run_response.tools.append(paused_tool)
+                    else:
+                        run_response.tools[started] = paused_tool
                 # Add requirement to the run_response
                 if run_response.requirements is None:
                     run_response.requirements = []
@@ -1591,6 +1606,28 @@ def handle_model_response_chunk(
                             events_to_skip=agent.events_to_skip,  # type: ignore
                             store_events=agent.store_events,
                         )
+
+        # A running tool call reported its progress: keep it on the run's tool call, then pass it on
+        elif model_response_event.event == ModelResponseEvent.tool_call_updated.value:
+            for update in model_response_event.tool_executions or []:
+                tools = run_response.tools or []
+                # A provider can reuse a call id on a later turn: the running call is the latest, as on completion
+                for position in reversed(range(len(tools))):
+                    if tools[position].tool_call_id == update.tool_call_id:
+                        # A new entry: the call's start event shares the old one and keeps its snapshot
+                        tools[position] = replace(
+                            tools[position],
+                            progress=update.progress,
+                            mcp_task=update.mcp_task if update.mcp_task is not None else tools[position].mcp_task,
+                        )
+                        break
+                if stream_events:
+                    yield handle_event(  # type: ignore
+                        create_tool_call_updated_event(from_run_response=run_response, tool=update),
+                        run_response,
+                        events_to_skip=agent.events_to_skip,  # type: ignore
+                        store_events=agent.store_events,
+                    )
 
         # If the model response is a tool_call_completed, update the existing tool call in the run_response
         elif model_response_event.event == ModelResponseEvent.tool_call_completed.value:

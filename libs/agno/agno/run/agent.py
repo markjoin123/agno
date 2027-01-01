@@ -5,13 +5,14 @@ from time import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union, get_args
 
 from pydantic import BaseModel, Field
+from pydantic_core import to_json
 
 from agno.media import Audio, File, Image, Video
 from agno.metrics import RunMetrics
 from agno.models.message import Citations, Message
 from agno.models.response import ToolExecution
 from agno.reasoning.step import ReasoningStep
-from agno.run.base import BaseRunOutputEvent, CancellationStage, MessageReferences, RunStatus
+from agno.run.base import BaseRunOutputEvent, CancellationStage, MessageReferences, RunErrorCause, RunStatus
 from agno.run.requirement import RunRequirement
 from agno.utils.log import log_error
 from agno.utils.media import (
@@ -21,6 +22,7 @@ from agno.utils.media import (
     reconstruct_response_audio,
     reconstruct_videos,
 )
+from agno.utils.message import message_input_to_dict
 
 if TYPE_CHECKING:
     from agno.compaction.types import CompactionRecord
@@ -62,10 +64,11 @@ class RunInput:
 
         if isinstance(self.input_content, (str)):
             return self.input_content
+        # Message is a BaseModel, but model_dump_json fails on its media bytes, so it is matched first
+        elif isinstance(self.input_content, Message):
+            return to_json(message_input_to_dict(self.input_content)).decode("utf-8")
         elif isinstance(self.input_content, BaseModel):
             return self.input_content.model_dump_json(exclude_none=True)
-        elif isinstance(self.input_content, Message):
-            return json.dumps(self.input_content.to_dict(), ensure_ascii=False)
         elif isinstance(self.input_content, list):
             try:
                 return json.dumps(self.to_dict().get("input_content"), ensure_ascii=False)
@@ -81,10 +84,10 @@ class RunInput:
         if self.input_content is not None:
             if isinstance(self.input_content, (str)):
                 result["input_content"] = self.input_content
+            elif isinstance(self.input_content, Message):
+                result["input_content"] = message_input_to_dict(self.input_content)
             elif isinstance(self.input_content, BaseModel):
                 result["input_content"] = self.input_content.model_dump(exclude_none=True)
-            elif isinstance(self.input_content, Message):
-                result["input_content"] = self.input_content.to_dict()
             elif isinstance(self.input_content, list):
                 serialized_items: List[Any] = []
                 for item in self.input_content:
@@ -165,6 +168,7 @@ class RunEvent(str, Enum):
     tool_call_started = "ToolCallStarted"
     tool_call_completed = "ToolCallCompleted"
     tool_call_error = "ToolCallError"
+    tool_call_updated = "ToolCallUpdated"
 
     reasoning_started = "ReasoningStarted"
     reasoning_step = "ReasoningStep"
@@ -296,10 +300,15 @@ class RunCompletedEvent(BaseAgentRunEvent):
     metadata: Optional[Dict[str, Any]] = None
     metrics: Optional[RunMetrics] = None
     session_state: Optional[Dict[str, Any]] = None
+    decisions: Optional[Dict[str, Any]] = None
 
 
 @dataclass
 class RunPausedEvent(BaseAgentRunEvent):
+    # An external agent's (Claude Code, Codex) native permission request or question: owner, digest and
+    # native context, carried from a sandbox runtime to the host so the paused run can record it.
+    external_agent_request: Optional[Dict[str, Any]] = None
+    content: Optional[Any] = None
     event: str = RunEvent.run_paused.value
     tools: Optional[List[ToolExecution]] = None
     requirements: Optional[List[RunRequirement]] = None
@@ -317,6 +326,8 @@ class RunPausedEvent(BaseAgentRunEvent):
 
 @dataclass
 class RunContinuedEvent(BaseAgentRunEvent):
+    # The external agent's permission request or question this continuation answered.
+    external_agent_request_id: Optional[str] = None
     event: str = RunEvent.run_continued.value
 
 
@@ -439,6 +450,17 @@ class ToolCallErrorEvent(BaseAgentRunEvent):
     event: str = RunEvent.tool_call_error.value
     tool: Optional[ToolExecution] = None
     error: Optional[str] = None
+
+
+@dataclass
+class ToolCallUpdatedEvent(BaseAgentRunEvent):
+    """A running tool call reported its progress, in ``tool.progress``: see ``agno.tools.report_tool_progress``.
+
+    An MCP task call reports its task's status as progress, with the task's details in ``tool.mcp_task``.
+    """
+
+    event: str = RunEvent.tool_call_updated.value
+    tool: Optional[ToolExecution] = None
 
 
 @dataclass
@@ -569,6 +591,7 @@ RunOutputEvent = Union[
     ToolCallStartedEvent,
     ToolCallCompletedEvent,
     ToolCallErrorEvent,
+    ToolCallUpdatedEvent,
     ParserModelResponseStartedEvent,
     ParserModelResponseCompletedEvent,
     OutputModelResponseStartedEvent,
@@ -616,6 +639,7 @@ RUN_EVENT_TYPE_REGISTRY = {
     RunEvent.tool_call_started.value: ToolCallStartedEvent,
     RunEvent.tool_call_completed.value: ToolCallCompletedEvent,
     RunEvent.tool_call_error.value: ToolCallErrorEvent,
+    RunEvent.tool_call_updated.value: ToolCallUpdatedEvent,
     RunEvent.parser_model_response_started.value: ParserModelResponseStartedEvent,
     RunEvent.parser_model_response_completed.value: ParserModelResponseCompletedEvent,
     RunEvent.output_model_response_started.value: OutputModelResponseStartedEvent,
@@ -685,6 +709,9 @@ class RunOutput:
 
     followups: Optional[List[str]] = None
 
+    # Per-field answers with probabilities, set when the agent's model is a decision model
+    decisions: Optional[Dict[str, Any]] = None
+
     metadata: Optional[Dict[str, Any]] = None
     session_state: Optional[Dict[str, Any]] = None
 
@@ -702,6 +729,8 @@ class RunOutput:
     # None on runs written before the field existed and on shutdown
     # interrupts: consumers treat None as unknown.
     cancellation_stage: Optional[CancellationStage] = None
+    # For an ERROR run that AgentOS failed, why (see RunErrorCause). None when the run failed by itself.
+    error_cause: Optional[RunErrorCause] = None
 
     # User control flow (HITL) requirements to continue a run when paused, in order of arrival
     requirements: Optional[list[RunRequirement]] = None
@@ -733,6 +762,13 @@ class RunOutput:
         if not self.requirements:
             return []
         return [requirement for requirement in self.requirements if not requirement.is_resolved()]
+
+    def raise_for_status(self) -> None:
+        """Raise RunStatusError unless this run completed successfully. Inspect the exception's status for pauses or cancellation."""
+        if self.status != RunStatus.completed:
+            from agno.exceptions import RunStatusError
+
+            raise RunStatusError(self)
 
     @property
     def is_paused(self):
@@ -776,6 +812,7 @@ class RunOutput:
         "references",
         "requirements",
         "followups",
+        "decisions",
     )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -806,6 +843,9 @@ class RunOutput:
         if self.cancellation_stage is not None:
             _dict["cancellation_stage"] = getattr(self.cancellation_stage, "value", self.cancellation_stage)
 
+        if self.error_cause is not None:
+            _dict["error_cause"] = getattr(self.error_cause, "value", self.error_cause)
+
         if self.messages is not None:
             _dict["messages"] = [m.to_dict() for m in self.messages]
 
@@ -826,6 +866,11 @@ class RunOutput:
 
         if self.followups is not None:
             _dict["followups"] = self.followups
+
+        if self.decisions is not None:
+            from agno.models.decision.types import answers_to_dict
+
+            _dict["decisions"] = answers_to_dict(self.decisions)
 
         if self.images is not None:
             _dict["images"] = []
@@ -955,8 +1000,7 @@ class RunOutput:
             input_obj = RunInput.from_dict(input_data)
 
         metrics = data.pop("metrics", None)
-        if metrics:
-            metrics = RunMetrics.from_dict(metrics)
+        metrics = RunMetrics.from_dict(metrics) if metrics else None
 
         compaction = data.pop("compaction", None)
         if compaction:
@@ -981,11 +1025,19 @@ class RunOutput:
         if references is not None:
             references = [MessageReferences.model_validate(reference) for reference in references]
 
+        decisions = data.pop("decisions", None)
+        if decisions is not None:
+            from agno.models.decision.types import answers_from_dict
+
+            decisions = answers_from_dict(decisions)
+
         # Filter data to only include fields that are actually defined in the RunOutput dataclass
         from dataclasses import fields
 
         if "cancellation_stage" in data:
             data["cancellation_stage"] = CancellationStage.coerce(data["cancellation_stage"])
+        if "error_cause" in data:
+            data["error_cause"] = RunErrorCause.coerce(data["error_cause"])
         # Stored runs carry the status as its string value; readers expect the enum, so a value
         # that is not one of ours is left as is rather than rejected.
         if isinstance(data.get("status"), str):
@@ -1015,6 +1067,7 @@ class RunOutput:
             reasoning_messages=reasoning_messages,
             references=references,
             requirements=requirements,
+            decisions=decisions,
             **filtered_data,
         )
 

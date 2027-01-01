@@ -17,6 +17,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from agno.agent.agent import Agent
 
+from agno.agent._init import chat_model
 from agno.db.base import SessionType
 from agno.metrics import SessionMetrics
 from agno.models.message import Message
@@ -37,6 +38,7 @@ from agno.utils.agent import (
     update_session_state_util,
 )
 from agno.utils.log import log_debug, log_error, log_warning
+from agno.utils.message import copy_messages
 
 # ---------------------------------------------------------------------------
 # Session initialization
@@ -290,6 +292,11 @@ async def asave_session(agent: Agent, session: Union[AgentSession, TeamSession, 
         log_debug(f"Created or updated AgentSession record: {session.session_id}")
 
 
+def saves_its_runs(agent: Agent) -> bool:
+    """Whether the agent saves its own runs: a team member's or a workflow step's are saved by the team or workflow."""
+    return agent.db is not None and agent.team_id is None and agent.workflow_id is None
+
+
 def save_run(
     agent: Agent,
     run: RunOutput,
@@ -321,7 +328,7 @@ def save_run(
     if _init.has_async_db(agent):
         raise ValueError("Cannot use sync save_run() with an async database. Use asave_run() instead.")
 
-    if agent.db is not None and agent.team_id is None and agent.workflow_id is None:
+    if saves_its_runs(agent):
         _storage.upsert_run(agent, run=run, session_id=session_id, user_id=user_id, run_index=run_index)
         log_debug(f"Saved run {run.run_id} to session {session_id}")
 
@@ -350,7 +357,7 @@ async def asave_run(
     """
     from agno.agent import _storage
 
-    if agent.db is not None and agent.team_id is None and agent.workflow_id is None:
+    if saves_its_runs(agent):
         await _storage.aupsert_run(agent, run=run, session_id=session_id, user_id=user_id, run_index=run_index)
         log_debug(f"Saved run {run.run_id} to session {session_id}")
 
@@ -574,7 +581,7 @@ def generate_session_name(agent: Agent, session: AgentSession, max_retries: int 
     generate_name_messages = [system_message, user_message]
 
     # Generate name
-    generated_name = agent.model.response(messages=generate_name_messages)
+    generated_name = chat_model(agent).response(messages=generate_name_messages)
     content = generated_name.content
     if content is None:
         if _attempt >= max_retries:
@@ -730,11 +737,11 @@ async def aget_session_metrics(agent: Agent, session_id: Optional[str] = None) -
     return await aget_session_metrics_util(agent, session_id=session_id)
 
 
-def update_session_metrics(agent: Agent, session: AgentSession, run_response: RunOutput) -> None:
-    """Calculate session metrics convert run Metrics to SessionMetrics."""
+def update_session_metrics(agent: Agent, session: AgentSession) -> None:
+    """Calculate session metrics from the session's runs."""
     from agno.agent._storage import update_session_metrics as _update_session_metrics_storage
 
-    _update_session_metrics_storage(agent, session=session, run_response=run_response)
+    _update_session_metrics_storage(agent, session=session)
 
 
 # ---------------------------------------------------------------------------
@@ -789,7 +796,9 @@ def get_session_messages(
         skip_history_messages: Skip messages that were tagged as history in previous runs.
 
     Returns:
-        List[Message]: The messages for the session.
+        List[Message]: Independent copies of the messages for the session.
+        Editing a returned message, including nested content, does not change
+        stored session state or the next model prompt.
     """
     session_id = session_id or agent.session_id
     if session_id is None:
@@ -804,23 +813,27 @@ def get_session_messages(
 
     # Handle the case in which the agent is reusing a team session
     if isinstance(session, TeamSession):
-        return session.get_messages(
-            member_ids=[agent.id] if agent.team_id and agent.id else None,
+        return copy_messages(
+            session.get_messages(
+                member_ids=[agent.id] if agent.team_id and agent.id else None,
+                last_n_runs=last_n_runs,
+                limit=limit,
+                skip_roles=skip_roles,
+                skip_statuses=skip_statuses,
+                skip_history_messages=skip_history_messages,
+            )
+        )
+
+    return copy_messages(
+        session.get_messages(
+            # Only filter by agent_id if this is part of a team
+            agent_id=agent.id if agent.team_id is not None else None,
             last_n_runs=last_n_runs,
             limit=limit,
             skip_roles=skip_roles,
             skip_statuses=skip_statuses,
             skip_history_messages=skip_history_messages,
         )
-
-    return session.get_messages(
-        # Only filter by agent_id if this is part of a team
-        agent_id=agent.id if agent.team_id is not None else None,
-        last_n_runs=last_n_runs,
-        limit=limit,
-        skip_roles=skip_roles,
-        skip_statuses=skip_statuses,
-        skip_history_messages=skip_history_messages,
     )
 
 
@@ -845,7 +858,9 @@ async def aget_session_messages(
         skip_history_messages: Skip messages that were tagged as history in previous runs.
 
     Returns:
-        List[Message]: The messages for the session.
+        List[Message]: Independent copies of the messages for the session.
+        Editing a returned message, including nested content, does not change
+        stored session state or the next model prompt.
     """
     session_id = session_id or agent.session_id
     if session_id is None:
@@ -860,23 +875,27 @@ async def aget_session_messages(
 
     # Handle the case in which the agent is reusing a team session
     if isinstance(session, TeamSession):
-        return session.get_messages(
-            member_ids=[agent.id] if agent.team_id and agent.id else None,
+        return copy_messages(
+            session.get_messages(
+                member_ids=[agent.id] if agent.team_id and agent.id else None,
+                last_n_runs=last_n_runs,
+                limit=limit,
+                skip_roles=skip_roles,
+                skip_statuses=skip_statuses,
+                skip_history_messages=skip_history_messages,
+            )
+        )
+
+    # Only filter by agent_id if this is part of a team
+    return copy_messages(
+        session.get_messages(
+            agent_id=agent.id if agent.team_id is not None else None,
             last_n_runs=last_n_runs,
             limit=limit,
             skip_roles=skip_roles,
             skip_statuses=skip_statuses,
             skip_history_messages=skip_history_messages,
         )
-
-    # Only filter by agent_id if this is part of a team
-    return session.get_messages(
-        agent_id=agent.id if agent.team_id is not None else None,
-        last_n_runs=last_n_runs,
-        limit=limit,
-        skip_roles=skip_roles,
-        skip_statuses=skip_statuses,
-        skip_history_messages=skip_history_messages,
     )
 
 
@@ -888,9 +907,15 @@ def get_chat_history(
 
     Returns:
         A list of user and assistant Messages belonging to the session.
+        The returned messages are copies, so editing them does not change
+        stored session state.
     """
     return get_session_messages(
-        agent, session_id=session_id, last_n_runs=last_n_runs, skip_roles=["system", "tool"], skip_statuses=[]
+        agent,
+        session_id=session_id,
+        last_n_runs=last_n_runs,
+        skip_roles=["system", "developer", "tool"],
+        skip_statuses=[],
     )
 
 
@@ -902,9 +927,15 @@ async def aget_chat_history(
 
     Returns:
         A list of user and assistant Messages belonging to the session.
+        The returned messages are copies, so editing them does not change
+        stored session state.
     """
     return await aget_session_messages(
-        agent, session_id=session_id, last_n_runs=last_n_runs, skip_roles=["system", "tool"], skip_statuses=[]
+        agent,
+        session_id=session_id,
+        last_n_runs=last_n_runs,
+        skip_roles=["system", "developer", "tool"],
+        skip_statuses=[],
     )
 
 
