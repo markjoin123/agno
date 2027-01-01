@@ -54,6 +54,21 @@ def message_input_to_dict(message: Message) -> Dict[str, Any]:
     return data
 
 
+def copy_messages(messages: Sequence[Message]) -> List[Message]:
+    """Deep-copy messages returned by a public history read.
+
+    Session and database caches hand out the stored ``Message`` objects.
+    Callers of ``get_chat_history`` and ``get_session_messages`` may edit,
+    redact, or annotate those results, so the public getters return copies.
+    A shallow copy is not enough: ``content`` can be a list of blocks, and
+    ``tool_calls``, media, and references are nested mutable state.
+
+    Internal run paths keep using ``session.get_messages()`` directly and
+    copy only when they need to tag or rewrite a message.
+    """
+    return [message.model_copy(deep=True) for message in messages]
+
+
 def copy_history_message(msg: Message) -> Message:
     """Copy a history message and tag the copy with from_history=True.
 

@@ -39,6 +39,7 @@ from agno.utils.agent import (
     update_session_state_util,
 )
 from agno.utils.log import log_debug, log_warning
+from agno.utils.message import copy_messages
 
 # ---------------------------------------------------------------------------
 # Session read / write
@@ -944,7 +945,9 @@ def get_session_messages(
         skip_member_messages: Skip messages created by members of the team.
 
     Returns:
-        List[Message]: The messages for the session.
+        List[Message]: Independent copies of the messages for the session.
+        Editing a returned message, including nested content, does not change
+        stored session state or the next model prompt.
     """
     session_id = session_id or team.session_id
     if session_id is None:
@@ -955,15 +958,17 @@ def get_session_messages(
     if session is None:
         raise Exception("Session not found")
 
-    return session.get_messages(
-        team_id=team.id,
-        member_ids=member_ids,
-        last_n_runs=last_n_runs,
-        limit=limit,
-        skip_roles=skip_roles,
-        skip_statuses=skip_statuses,
-        skip_history_messages=skip_history_messages,
-        skip_member_messages=skip_member_messages,
+    return copy_messages(
+        session.get_messages(
+            team_id=team.id,
+            member_ids=member_ids,
+            last_n_runs=last_n_runs,
+            limit=limit,
+            skip_roles=skip_roles,
+            skip_statuses=skip_statuses,
+            skip_history_messages=skip_history_messages,
+            skip_member_messages=skip_member_messages,
+        )
     )
 
 
@@ -991,7 +996,9 @@ async def aget_session_messages(
         skip_member_messages: Skip messages created by members of the team.
 
     Returns:
-        List[Message]: The messages for the session.
+        List[Message]: Independent copies of the messages for the session.
+        Editing a returned message, including nested content, does not change
+        stored session state or the next model prompt.
     """
     session_id = session_id or team.session_id
     if session_id is None:
@@ -1002,15 +1009,17 @@ async def aget_session_messages(
     if session is None:
         raise Exception("Session not found")
 
-    return session.get_messages(
-        team_id=team.id,
-        member_ids=member_ids,
-        last_n_runs=last_n_runs,
-        limit=limit,
-        skip_roles=skip_roles,
-        skip_statuses=skip_statuses,
-        skip_history_messages=skip_history_messages,
-        skip_member_messages=skip_member_messages,
+    return copy_messages(
+        session.get_messages(
+            team_id=team.id,
+            member_ids=member_ids,
+            last_n_runs=last_n_runs,
+            limit=limit,
+            skip_roles=skip_roles,
+            skip_statuses=skip_statuses,
+            skip_history_messages=skip_history_messages,
+            skip_member_messages=skip_member_messages,
+        )
     )
 
 
@@ -1025,6 +1034,8 @@ def get_chat_history(
 
     Returns:
         List[Message]: The chat history from the session.
+        The returned messages are copies, so editing them does not change
+        stored session state.
     """
     return get_session_messages(
         team,
@@ -1045,6 +1056,8 @@ async def aget_chat_history(
         session_id: The session ID to get the chat history for. If not provided, the current cached session ID is used.
     Returns:
         List[Message]: The chat history from the session.
+        The returned messages are copies, so editing them does not change
+        stored session state.
     """
     return await aget_session_messages(
         team,

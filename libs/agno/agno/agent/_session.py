@@ -38,6 +38,7 @@ from agno.utils.agent import (
     update_session_state_util,
 )
 from agno.utils.log import log_debug, log_error, log_warning
+from agno.utils.message import copy_messages
 
 # ---------------------------------------------------------------------------
 # Session initialization
@@ -795,7 +796,9 @@ def get_session_messages(
         skip_history_messages: Skip messages that were tagged as history in previous runs.
 
     Returns:
-        List[Message]: The messages for the session.
+        List[Message]: Independent copies of the messages for the session.
+        Editing a returned message, including nested content, does not change
+        stored session state or the next model prompt.
     """
     session_id = session_id or agent.session_id
     if session_id is None:
@@ -810,23 +813,27 @@ def get_session_messages(
 
     # Handle the case in which the agent is reusing a team session
     if isinstance(session, TeamSession):
-        return session.get_messages(
-            member_ids=[agent.id] if agent.team_id and agent.id else None,
+        return copy_messages(
+            session.get_messages(
+                member_ids=[agent.id] if agent.team_id and agent.id else None,
+                last_n_runs=last_n_runs,
+                limit=limit,
+                skip_roles=skip_roles,
+                skip_statuses=skip_statuses,
+                skip_history_messages=skip_history_messages,
+            )
+        )
+
+    return copy_messages(
+        session.get_messages(
+            # Only filter by agent_id if this is part of a team
+            agent_id=agent.id if agent.team_id is not None else None,
             last_n_runs=last_n_runs,
             limit=limit,
             skip_roles=skip_roles,
             skip_statuses=skip_statuses,
             skip_history_messages=skip_history_messages,
         )
-
-    return session.get_messages(
-        # Only filter by agent_id if this is part of a team
-        agent_id=agent.id if agent.team_id is not None else None,
-        last_n_runs=last_n_runs,
-        limit=limit,
-        skip_roles=skip_roles,
-        skip_statuses=skip_statuses,
-        skip_history_messages=skip_history_messages,
     )
 
 
@@ -851,7 +858,9 @@ async def aget_session_messages(
         skip_history_messages: Skip messages that were tagged as history in previous runs.
 
     Returns:
-        List[Message]: The messages for the session.
+        List[Message]: Independent copies of the messages for the session.
+        Editing a returned message, including nested content, does not change
+        stored session state or the next model prompt.
     """
     session_id = session_id or agent.session_id
     if session_id is None:
@@ -866,23 +875,27 @@ async def aget_session_messages(
 
     # Handle the case in which the agent is reusing a team session
     if isinstance(session, TeamSession):
-        return session.get_messages(
-            member_ids=[agent.id] if agent.team_id and agent.id else None,
+        return copy_messages(
+            session.get_messages(
+                member_ids=[agent.id] if agent.team_id and agent.id else None,
+                last_n_runs=last_n_runs,
+                limit=limit,
+                skip_roles=skip_roles,
+                skip_statuses=skip_statuses,
+                skip_history_messages=skip_history_messages,
+            )
+        )
+
+    # Only filter by agent_id if this is part of a team
+    return copy_messages(
+        session.get_messages(
+            agent_id=agent.id if agent.team_id is not None else None,
             last_n_runs=last_n_runs,
             limit=limit,
             skip_roles=skip_roles,
             skip_statuses=skip_statuses,
             skip_history_messages=skip_history_messages,
         )
-
-    # Only filter by agent_id if this is part of a team
-    return session.get_messages(
-        agent_id=agent.id if agent.team_id is not None else None,
-        last_n_runs=last_n_runs,
-        limit=limit,
-        skip_roles=skip_roles,
-        skip_statuses=skip_statuses,
-        skip_history_messages=skip_history_messages,
     )
 
 
@@ -894,6 +907,8 @@ def get_chat_history(
 
     Returns:
         A list of user and assistant Messages belonging to the session.
+        The returned messages are copies, so editing them does not change
+        stored session state.
     """
     return get_session_messages(
         agent,
@@ -912,6 +927,8 @@ async def aget_chat_history(
 
     Returns:
         A list of user and assistant Messages belonging to the session.
+        The returned messages are copies, so editing them does not change
+        stored session state.
     """
     return await aget_session_messages(
         agent,
